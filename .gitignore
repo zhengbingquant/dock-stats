@@ -1,0 +1,4 @@
+*.shell-extension.zip
+schemas/gschemas.compiled
+.DS_Store
+__pycache__/

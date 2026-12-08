@@ -1,0 +1,202 @@
+/* Dock Stats - Light minimal telemetry inside Ubuntu Dock */
+
+.dock-stats-root.vertical {
+  margin: 4px 0 6px 0;
+  padding: 0;
+}
+
+.dock-stats-root.horizontal {
+  margin: 0 6px 0 4px;
+  padding: 0;
+}
+
+.dock-stats-root.vertical .dock-stats-divider {
+  height: 1px;
+  background-color: rgba(255, 255, 255, 0.12);
+  margin: 2px 8px 6px 8px;
+}
+
+.dock-stats-root.horizontal .dock-stats-divider {
+  width: 1px;
+  background-color: rgba(255, 255, 255, 0.12);
+  margin: 8px 6px 8px 2px;
+}
+
+.dock-stats-root.vertical .dock-stats-card {
+  width: 60px;
+  padding: 4px 4px 7px 4px;
+  border-radius: 11px;
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  spacing: 6px;
+}
+
+.dock-stats-root.horizontal .dock-stats-card {
+  padding: 4px 8px;
+  border-radius: 11px;
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  spacing: 8px;
+}
+
+.dock-stats-card:hover {
+  background-color: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.15);
+}
+
+.dock-stats-arrow-btn {
+  padding: 4px 2px;
+  border-radius: 7px;
+  color: rgba(255, 255, 255, 0.72);
+  background-color: rgba(255, 255, 255, 0.03);
+}
+
+.dock-stats-arrow-btn:hover,
+.dock-stats-arrow-btn:focus {
+  color: rgba(255, 255, 255, 0.98);
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+.dock-stats-arrow-icon {
+  icon-size: 16px;
+}
+
+.dock-stats-root.vertical .dock-stats-group {
+  spacing: 8px;
+}
+
+.dock-stats-root.horizontal .dock-stats-group {
+  spacing: 10px;
+}
+
+.dock-stats-root.vertical .dock-stats-inner-sep {
+  height: 1px;
+  background-color: rgba(255, 255, 255, 0.10);
+  margin: 2px 1px;
+}
+
+.dock-stats-root.horizontal .dock-stats-inner-sep {
+  width: 1px;
+  background-color: rgba(255, 255, 255, 0.10);
+  margin: 2px 2px;
+}
+
+.dock-stats-row {
+  spacing: 2px;
+}
+
+.dock-stats-row.compact {
+  min-width: 44px;
+}
+
+.dock-stats-row-top {
+  spacing: 2px;
+}
+
+.dock-stats-key {
+  font-size: 10px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.dock-stats-badge {
+  font-size: 9.5px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.54);
+}
+
+.dock-stats-val {
+  font-size: 15px;
+  font-weight: 700;
+  color: rgba(246, 248, 252, 0.96);
+}
+
+.dock-stats-row.compact .dock-stats-val {
+  font-size: 13px;
+}
+
+.dock-stats-val.net {
+  font-size: 12.5px;
+}
+
+.dock-stats-val.level-low {
+  color: rgba(246, 248, 252, 0.96);
+}
+
+.dock-stats-val.level-mid {
+  color: #fbd38d;
+}
+
+.dock-stats-val.level-high {
+  color: #fca5a5;
+}
+
+.dock-stats-val.level-idle {
+  color: rgba(255, 255, 255, 0.45);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dock-stats-sub {
+  font-size: 9.5px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.dock-stats-tooltip {
+  font-size: 12px;
+  padding: 7px 11px;
+  border-radius: 8px;
+}
+
+/* Light dock fallback if user applies a bright shell dock theme */
+.dock-stats-root.light-dock .dock-stats-divider,
+.dock-stats-root.light-dock .dock-stats-inner-sep {
+  background-color: rgba(0, 0, 0, 0.12);
+}
+
+.dock-stats-root.light-dock .dock-stats-card {
+  background-color: rgba(0, 0, 0, 0.055);
+  border-color: rgba(0, 0, 0, 0.10);
+}
+
+.dock-stats-root.light-dock .dock-stats-card:hover {
+  background-color: rgba(0, 0, 0, 0.085);
+}
+
+.dock-stats-root.light-dock .dock-stats-arrow-btn {
+  color: rgba(0, 0, 0, 0.68);
+  background-color: rgba(0, 0, 0, 0.03);
+}
+
+.dock-stats-root.light-dock .dock-stats-arrow-btn:hover,
+.dock-stats-root.light-dock .dock-stats-arrow-btn:focus {
+  color: rgba(0, 0, 0, 0.95);
+  background-color: rgba(0, 0, 0, 0.10);
+}
+
+.dock-stats-root.light-dock .dock-stats-key,
+.dock-stats-root.light-dock .dock-stats-badge {
+  color: rgba(0, 0, 0, 0.62);
+}
+
+.dock-stats-root.light-dock .dock-stats-val,
+.dock-stats-root.light-dock .dock-stats-val.level-low {
+  color: rgba(18, 22, 28, 0.94);
+}
+
+.dock-stats-root.light-dock .dock-stats-val.level-mid {
+  color: #b45309;
+}
+
+.dock-stats-root.light-dock .dock-stats-val.level-high {
+  color: #b91c1c;
+}
+
+.dock-stats-root.light-dock .dock-stats-val.level-idle {
+  color: rgba(0, 0, 0, 0.45);
+}
+
+.dock-stats-root.light-dock .dock-stats-sub {
+  color: rgba(0, 0, 0, 0.56);
+}

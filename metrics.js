@@ -1,0 +1,723 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+
+const TEXT_DECODER = new TextDecoder();
+export const MAX_HISTORY = 28;
+
+/**
+ * Append a numeric value to a bounded rolling history array.
+ *
+ * @param {number[]} list
+ * @param {number} value
+ * @param {number} [limit]
+ * @returns {number[]}
+ */
+export function pushHistoryValue(list, value, limit = MAX_HISTORY) {
+    list.push(Number.isFinite(value) ? value : 0);
+    if (list.length > limit)
+        list.splice(0, list.length - limit);
+    return list;
+}
+
+/**
+ * Promisified async file read without mutating global Gio prototypes.
+ *
+ * @param {string} path - Absolute file path
+ * @param {Gio.Cancellable|null} cancellable - Optional cancellable
+ * @returns {Promise<string|null>} Decoded UTF-8 file contents or null on error
+ */
+export function readFileTextAsync(path, cancellable = null) {
+    const file = Gio.File.new_for_path(path);
+    return new Promise(resolve => {
+        file.load_contents_async(cancellable, (src, res) => {
+            try {
+                const [ok, bytes] = src.load_contents_finish(res);
+                resolve(ok ? TEXT_DECODER.decode(bytes) : null);
+            } catch {
+                resolve(null);
+            }
+        });
+    });
+}
+
+/**
+ * Promisified async subprocess stdout reader without mutating global prototypes.
+ *
+ * @param {string[]} argv - Command and arguments
+ * @param {Gio.Cancellable|null} cancellable - Optional cancellable
+ * @returns {Promise<string|null>} Trimmed stdout or null on failure
+ */
+function runCommandTextAsync(argv, cancellable = null) {
+    return new Promise(resolve => {
+        try {
+            const proc = Gio.Subprocess.new(
+                argv,
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+            );
+            proc.communicate_utf8_async(null, cancellable, (src, res) => {
+                try {
+                    const [, stdout] = src.communicate_utf8_finish(res);
+                    if (src.get_successful() && stdout)
+                        resolve(stdout.trim());
+                    else
+                        resolve(null);
+                } catch {
+                    resolve(null);
+                }
+            });
+        } catch {
+            resolve(null);
+        }
+    });
+}
+
+/**
+ * Promisified filesystem usage query via Gio.
+ *
+ * @param {string} path - Mount path to inspect
+ * @param {Gio.Cancellable|null} cancellable - Optional cancellable
+ * @returns {Promise<{usedBytes: number, totalBytes: number, pct: number}|null>}
+ */
+function queryFilesystemUsageAsync(path, cancellable = null) {
+    const file = Gio.File.new_for_path(path);
+    return new Promise(resolve => {
+        file.query_filesystem_info_async(
+            'filesystem::size,filesystem::used,filesystem::free',
+            GLib.PRIORITY_DEFAULT,
+            cancellable,
+            (src, res) => {
+                try {
+                    const info = src.query_filesystem_info_finish(res);
+                    const total = info.get_attribute_uint64('filesystem::size');
+                    let used = info.get_attribute_uint64('filesystem::used');
+                    if (used === 0 && total > 0) {
+                        const free = info.get_attribute_uint64('filesystem::free');
+                        used = Math.max(0, total - free);
+                    }
+                    if (!total || total <= 0) {
+                        resolve(null);
+                        return;
+                    }
+                    const pct = Math.min(100, Math.max(0, Math.round((used / total) * 100)));
+                    resolve({usedBytes: used, totalBytes: total, pct});
+                } catch {
+                    resolve(null);
+                }
+            }
+        );
+    });
+}
+
+/**
+ * Parse aggregate CPU jiffies from /proc/stat text.
+ *
+ * @param {string} text - Contents of /proc/stat
+ * @returns {{active: number, idle: number, total: number}|null}
+ */
+export function parseProcStat(text) {
+    if (!text)
+        return null;
+    const line = text.split('\n').find(l => l.startsWith('cpu '));
+    if (!line)
+        return null;
+    const parts = line.trim().split(/\s+/).slice(1).map(n => Number.parseInt(n, 10) || 0);
+    if (parts.length < 4)
+        return null;
+
+    const user = parts[0];
+    const nice = parts[1];
+    const system = parts[2];
+    const idle = parts[3];
+    const iowait = parts[4] ?? 0;
+    const irq = parts[5] ?? 0;
+    const softirq = parts[6] ?? 0;
+    const steal = parts[7] ?? 0;
+
+    const idleTotal = idle + iowait;
+    const activeTotal = user + nice + system + irq + softirq + steal;
+    return {
+        active: activeTotal,
+        idle: idleTotal,
+        total: activeTotal + idleTotal,
+    };
+}
+
+/**
+ * Compute CPU percentage delta between two /proc/stat samples.
+ *
+ * @param {{active: number, total: number}|null} prev
+ * @param {{active: number, total: number}|null} curr
+ * @returns {number|null} Rounded percentage 0..100
+ */
+export function computeCpuUsage(prev, curr) {
+    if (!prev || !curr)
+        return null;
+    const deltaTotal = curr.total - prev.total;
+    const deltaActive = curr.active - prev.active;
+    if (deltaTotal <= 0 || deltaActive < 0)
+        return 0;
+    return Math.min(100, Math.max(0, Math.round((deltaActive / deltaTotal) * 100)));
+}
+
+/**
+ * Parse RAM and Swap usage from /proc/meminfo text.
+ *
+ * @param {string} text - Contents of /proc/meminfo
+ * @returns {{ramPct: number, ramUsedGiB: number, ramTotalGiB: number, swapPct: number|null, swapUsedGiB: number, swapTotalGiB: number}|null}
+ */
+export function parseMemInfo(text) {
+    if (!text)
+        return null;
+
+    const values = {};
+    for (const line of text.split('\n')) {
+        const match = /^([A-Za-z0-9_()]+):\s+(\d+)/.exec(line);
+        if (match)
+            values[match[1]] = Number.parseInt(match[2], 10);
+    }
+
+    const totalKb = values.MemTotal;
+    if (!totalKb || totalKb <= 0)
+        return null;
+
+    const availKb = values.MemAvailable ??
+        ((values.MemFree ?? 0) + (values.Buffers ?? 0) + (values.Cached ?? 0));
+    const usedKb = Math.max(0, totalKb - availKb);
+    const kbToGiB = 1024 * 1024;
+
+    const swapTotalKb = values.SwapTotal ?? 0;
+    const swapFreeKb = values.SwapFree ?? 0;
+    const swapUsedKb = Math.max(0, swapTotalKb - swapFreeKb);
+
+    return {
+        ramPct: Math.min(100, Math.max(0, Math.round((usedKb / totalKb) * 100))),
+        ramUsedGiB: usedKb / kbToGiB,
+        ramTotalGiB: totalKb / kbToGiB,
+        swapPct: swapTotalKb > 0
+            ? Math.min(100, Math.max(0, Math.round((swapUsedKb / swapTotalKb) * 100)))
+            : null,
+        swapUsedGiB: swapUsedKb / kbToGiB,
+        swapTotalGiB: swapTotalKb / kbToGiB,
+    };
+}
+
+/**
+ * Parse aggregate RX/TX bytes across non-loopback interfaces from /proc/net/dev.
+ *
+ * @param {string} text - Contents of /proc/net/dev
+ * @returns {{rxBytes: number, txBytes: number}|null}
+ */
+export function parseNetDev(text) {
+    if (!text)
+        return null;
+
+    let rxBytes = 0;
+    let txBytes = 0;
+    const lines = text.split('\n').slice(2);
+    for (const raw of lines) {
+        const line = raw.trim();
+        if (!line || !line.includes(':'))
+            continue;
+        const [ifaceRaw, rest] = line.split(':', 2);
+        const iface = ifaceRaw.trim();
+        if (iface === 'lo' || iface.startsWith('veth') || iface.startsWith('docker'))
+            continue;
+        const cols = rest.trim().split(/\s+/);
+        if (cols.length < 9)
+            continue;
+        rxBytes += Number.parseInt(cols[0], 10) || 0;
+        txBytes += Number.parseInt(cols[8], 10) || 0;
+    }
+    return {rxBytes, txBytes};
+}
+
+/**
+ * Format byte-per-second rate concisely to fit inside a narrow dock column.
+ *
+ * @param {number} bytesPerSec
+ * @returns {string}
+ */
+export function formatRateCompact(bytesPerSec) {
+    if (!Number.isFinite(bytesPerSec) || bytesPerSec < 0)
+        return '0B';
+    if (bytesPerSec < 1024)
+        return `${Math.round(bytesPerSec)}B`;
+    const kb = bytesPerSec / 1024;
+    if (kb < 100)
+        return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)}K`;
+    const mb = kb / 1024;
+    if (mb < 1)
+        return `${Math.round(kb)}K`;
+    if (mb < 100)
+        return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)}M`;
+    const gb = mb / 1024;
+    return `${gb.toFixed(1)}G`;
+}
+
+/**
+ * Format used/total GiB compactly (e.g. "8.2/30G").
+ *
+ * @param {number} usedGiB
+ * @param {number} totalGiB
+ * @returns {string}
+ */
+export function formatGiBPairCompact(usedGiB, totalGiB) {
+    if (!Number.isFinite(usedGiB) || !Number.isFinite(totalGiB) || totalGiB <= 0)
+        return '';
+    const usedStr = usedGiB < 10 ? usedGiB.toFixed(1) : `${Math.round(usedGiB)}`;
+    const totalStr = totalGiB < 10 ? totalGiB.toFixed(1) : `${Math.round(totalGiB)}`;
+    return `${usedStr}/${totalStr}G`;
+}
+
+/**
+ * Parse nvidia-smi CSV output: "utilization.gpu,memory.used,memory.total,temperature.gpu".
+ *
+ * @param {string} text
+ * @returns {{pct: number, memUsedMB: number, memTotalMB: number, tempC: number|null}|null}
+ */
+export function parseNvidiaSmiCsv(text) {
+    if (!text)
+        return null;
+    const firstLine = text.split('\n')[0]?.trim();
+    if (!firstLine)
+        return null;
+    const parts = firstLine.split(',').map(p => p.trim());
+    if (parts.length < 4)
+        return null;
+
+    const pct = Number.parseFloat(parts[0]);
+    const memUsedMB = Number.parseFloat(parts[1]);
+    const memTotalMB = Number.parseFloat(parts[2]);
+    const tempC = Number.parseFloat(parts[3]);
+    if (!Number.isFinite(pct))
+        return null;
+
+    return {
+        pct: Math.min(100, Math.max(0, Math.round(pct))),
+        memUsedMB: Number.isFinite(memUsedMB) ? memUsedMB : 0,
+        memTotalMB: Number.isFinite(memTotalMB) ? memTotalMB : 0,
+        tempC: Number.isFinite(tempC) ? Math.round(tempC) : null,
+    };
+}
+
+function listDirChildrenSync(dirPath) {
+    try {
+        const dir = Gio.File.new_for_path(dirPath);
+        const iter = dir.enumerate_children(
+            'standard::name',
+            Gio.FileQueryInfoFlags.NONE,
+            null
+        );
+        const names = [];
+        let info;
+        while ((info = iter.next_file(null)) !== null)
+            names.push(info.get_name());
+        iter.close(null);
+        return names;
+    } catch {
+        return [];
+    }
+}
+
+function readSmallFileSync(path) {
+    try {
+        const file = Gio.File.new_for_path(path);
+        const [ok, bytes] = file.load_contents(null);
+        return ok ? TEXT_DECODER.decode(bytes).trim() : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Asynchronous hardware/system telemetry sampler designed to avoid waking
+ * runtime-suspended discrete GPUs on hybrid laptops.
+ */
+export class MetricsMonitor {
+    constructor() {
+        this._listeners = new Set();
+        this._timerId = 0;
+        this._warmTimerId = 0;
+        this._cancellable = null;
+        this._sampling = false;
+        this._nvidiaInFlight = false;
+        this._nvidiaCooldownUntilUs = 0;
+        this._lastNvidiaStats = null;
+        this._intervalSec = 2;
+
+        this._prevCpu = null;
+        this._prevNet = null;
+        this._prevNetTimeUs = 0;
+        this._lastSnapshot = null;
+        this._history = {
+            cpu: [],
+            ram: [],
+            gpu: [],
+            igpu: [],
+            dgpu: [],
+            disk: [],
+            swap: [],
+            netRx: [],
+            netTx: [],
+            battery: [],
+        };
+
+        this._hardware = this._discoverHardware();
+    }
+
+    _discoverHardware() {
+        const hw = {
+            cpuTempPath: null,
+            amdGpuBusyPath: null,
+            amdGpuTempPath: null,
+            amdVramUsedPath: null,
+            amdVramTotalPath: null,
+            nvidiaStatusPath: null,
+            nvidiaAlwaysActive: false,
+            nvidiaSmiAvailable: Boolean(GLib.find_program_in_path('nvidia-smi')),
+            batteryCapacityPath: null,
+            batteryStatusPath: null,
+        };
+
+        // Discover hwmon CPU and GPU thermal inputs
+        const hwmonPriority = {k10temp: 1, coretemp: 1, zenpower: 1, acpitz: 2};
+        let bestCpuPriority = 99;
+
+        for (const entry of listDirChildrenSync('/sys/class/hwmon')) {
+            const base = `/sys/class/hwmon/${entry}`;
+            const name = readSmallFileSync(`${base}/name`);
+            if (!name)
+                continue;
+
+            const temp1 = `${base}/temp1_input`;
+            if (!GLib.file_test(temp1, GLib.FileTest.EXISTS))
+                continue;
+
+            const prio = hwmonPriority[name];
+            if (prio && prio < bestCpuPriority) {
+                bestCpuPriority = prio;
+                hw.cpuTempPath = temp1;
+            } else if (name === 'amdgpu' && !hw.amdGpuTempPath) {
+                hw.amdGpuTempPath = temp1;
+            }
+        }
+
+        // Discover DRM GPU endpoints (AMD/Intel sysfs + NVIDIA runtime power status)
+        for (const entry of listDirChildrenSync('/sys/class/drm')) {
+            if (!/^card\d+$/.test(entry))
+                continue;
+            const devBase = `/sys/class/drm/${entry}/device`;
+            const vendor = readSmallFileSync(`${devBase}/vendor`);
+            const busyPath = `${devBase}/gpu_busy_percent`;
+
+            if (GLib.file_test(busyPath, GLib.FileTest.EXISTS) && !hw.amdGpuBusyPath) {
+                hw.amdGpuBusyPath = busyPath;
+                if (GLib.file_test(`${devBase}/mem_info_vram_used`, GLib.FileTest.EXISTS)) {
+                    hw.amdVramUsedPath = `${devBase}/mem_info_vram_used`;
+                    hw.amdVramTotalPath = `${devBase}/mem_info_vram_total`;
+                }
+            } else if (vendor === '0x10de' && !hw.nvidiaStatusPath && !hw.nvidiaAlwaysActive) {
+                const statusPath = `${devBase}/power/runtime_status`;
+                if (GLib.file_test(statusPath, GLib.FileTest.EXISTS))
+                    hw.nvidiaStatusPath = statusPath;
+                else
+                    hw.nvidiaAlwaysActive = true;
+            }
+        }
+
+        // Discover laptop battery
+        for (const entry of listDirChildrenSync('/sys/class/power_supply')) {
+            if (!/^BAT\d+$/.test(entry))
+                continue;
+            const capPath = `/sys/class/power_supply/${entry}/capacity`;
+            if (GLib.file_test(capPath, GLib.FileTest.EXISTS)) {
+                hw.batteryCapacityPath = capPath;
+                hw.batteryStatusPath = `/sys/class/power_supply/${entry}/status`;
+                break;
+            }
+        }
+
+        return hw;
+    }
+
+    get lastSnapshot() {
+        return this._lastSnapshot;
+    }
+
+    addListener(callback) {
+        this._listeners.add(callback);
+        if (this._lastSnapshot)
+            callback(this._lastSnapshot);
+        this._ensureRunning();
+    }
+
+    removeListener(callback) {
+        this._listeners.delete(callback);
+        if (this._listeners.size === 0)
+            this.stop();
+    }
+
+    setIntervalSeconds(seconds) {
+        const clamped = Math.min(10, Math.max(1, Math.round(seconds)));
+        if (clamped === this._intervalSec)
+            return;
+        this._intervalSec = clamped;
+        if (this._timerId) {
+            GLib.source_remove(this._timerId);
+            this._timerId = 0;
+            this._ensureRunning();
+        }
+    }
+
+    refreshNow() {
+        this._sample().catch(() => {});
+    }
+
+    _ensureRunning() {
+        if (this._listeners.size === 0 || this._timerId)
+            return;
+        if (!this._cancellable || this._cancellable.is_cancelled())
+            this._cancellable = new Gio.Cancellable();
+
+        this._sample().catch(() => {});
+        if (!this._prevCpu && !this._warmTimerId) {
+            this._warmTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+                this._warmTimerId = 0;
+                if (this._listeners.size > 0)
+                    this._sample().catch(() => {});
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, this._intervalSec, () => {
+            if (this._listeners.size === 0) {
+                this._timerId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            this._sample().catch(() => {});
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    stop() {
+        if (this._warmTimerId) {
+            GLib.source_remove(this._warmTimerId);
+            this._warmTimerId = 0;
+        }
+        if (this._timerId) {
+            GLib.source_remove(this._timerId);
+            this._timerId = 0;
+        }
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
+        this._sampling = false;
+    }
+
+    destroy() {
+        this._listeners.clear();
+        this.stop();
+    }
+
+    async _sample() {
+        if (this._sampling)
+            return;
+        this._sampling = true;
+        const cancellable = this._cancellable;
+
+        try {
+            const hw = this._hardware;
+            const [
+                procStatText,
+                memInfoText,
+                netDevText,
+                cpuTempText,
+                amdBusyText,
+                amdTempText,
+                nvidiaStatusText,
+                batCapText,
+                batStatusText,
+                diskInfo,
+            ] = await Promise.all([
+                readFileTextAsync('/proc/stat', cancellable),
+                readFileTextAsync('/proc/meminfo', cancellable),
+                readFileTextAsync('/proc/net/dev', cancellable),
+                hw.cpuTempPath ? readFileTextAsync(hw.cpuTempPath, cancellable) : Promise.resolve(null),
+                hw.amdGpuBusyPath ? readFileTextAsync(hw.amdGpuBusyPath, cancellable) : Promise.resolve(null),
+                hw.amdGpuTempPath ? readFileTextAsync(hw.amdGpuTempPath, cancellable) : Promise.resolve(null),
+                hw.nvidiaStatusPath ? readFileTextAsync(hw.nvidiaStatusPath, cancellable) : Promise.resolve(null),
+                hw.batteryCapacityPath ? readFileTextAsync(hw.batteryCapacityPath, cancellable) : Promise.resolve(null),
+                hw.batteryStatusPath ? readFileTextAsync(hw.batteryStatusPath, cancellable) : Promise.resolve(null),
+                queryFilesystemUsageAsync('/', cancellable),
+            ]);
+
+            if (cancellable?.is_cancelled())
+                return;
+
+            // CPU
+            const hasCpuBaseline = this._prevCpu !== null;
+            const currCpu = parseProcStat(procStatText);
+            const cpuPct = hasCpuBaseline
+                ? (computeCpuUsage(this._prevCpu, currCpu) ?? 0)
+                : 0;
+            this._prevCpu = currCpu;
+
+            const cpuTempRaw = cpuTempText ? Number.parseInt(cpuTempText.trim(), 10) : NaN;
+            const cpuTempC = Number.isFinite(cpuTempRaw) ? Math.round(cpuTempRaw / 1000) : null;
+
+            // RAM & Swap
+            const mem = parseMemInfo(memInfoText);
+
+            // Network rate
+            const nowUs = GLib.get_monotonic_time();
+            const hasNetBaseline = this._prevNet !== null && this._prevNetTimeUs > 0;
+            const currNet = parseNetDev(netDevText);
+            let netRxBps = 0;
+            let netTxBps = 0;
+            if (hasNetBaseline && currNet) {
+                const elapsedSec = (nowUs - this._prevNetTimeUs) / 1_000_000;
+                if (elapsedSec > 0.05) {
+                    netRxBps = Math.max(0, (currNet.rxBytes - this._prevNet.rxBytes) / elapsedSec);
+                    netTxBps = Math.max(0, (currNet.txBytes - this._prevNet.txBytes) / elapsedSec);
+                }
+            }
+            this._prevNet = currNet;
+            this._prevNetTimeUs = nowUs;
+
+            // AMD / sysfs iGPU
+            const igpuRaw = amdBusyText ? Number.parseInt(amdBusyText.trim(), 10) : NaN;
+            const igpuPct = Number.isFinite(igpuRaw)
+                ? Math.min(100, Math.max(0, igpuRaw))
+                : null;
+            const igpuTempRaw = amdTempText ? Number.parseInt(amdTempText.trim(), 10) : NaN;
+            const igpuTempC = Number.isFinite(igpuTempRaw) ? Math.round(igpuTempRaw / 1000) : null;
+
+            // NVIDIA dGPU (never wake when runtime-suspended; back off if idle so D3cold can engage)
+            const dgpuPresent = Boolean((hw.nvidiaStatusPath || hw.nvidiaAlwaysActive) && hw.nvidiaSmiAvailable);
+            const nvidiaState = nvidiaStatusText?.trim() ?? '';
+            const rawDgpuActive = dgpuPresent && (hw.nvidiaAlwaysActive || nvidiaState === 'active');
+            let dgpuStats = null;
+
+            if (!rawDgpuActive) {
+                this._nvidiaCooldownUntilUs = 0;
+                this._lastNvidiaStats = null;
+            } else if (nowUs < this._nvidiaCooldownUntilUs) {
+                dgpuStats = this._lastNvidiaStats;
+            } else if (!this._nvidiaInFlight) {
+                this._nvidiaInFlight = true;
+                try {
+                    const out = await runCommandTextAsync([
+                        'nvidia-smi',
+                        '--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu',
+                        '--format=csv,noheader,nounits',
+                    ], cancellable);
+                    dgpuStats = parseNvidiaSmiCsv(out);
+                    if (dgpuStats && !hw.nvidiaAlwaysActive &&
+                        dgpuStats.pct <= 5 && dgpuStats.memUsedMB < 64) {
+                        this._nvidiaCooldownUntilUs = GLib.get_monotonic_time() + 35_000_000;
+                        this._lastNvidiaStats = null;
+                        dgpuStats = null;
+                    } else {
+                        this._nvidiaCooldownUntilUs = 0;
+                        this._lastNvidiaStats = dgpuStats;
+                    }
+                } finally {
+                    this._nvidiaInFlight = false;
+                }
+            }
+
+            const dgpuActive = Boolean(rawDgpuActive && dgpuStats !== null);
+
+            if (cancellable?.is_cancelled())
+                return;
+
+            // Primary GPU percentage shown on compact dock view
+            let gpuPct = 0;
+            let gpuTempC = igpuTempC;
+            if (dgpuStats) {
+                gpuPct = igpuPct !== null ? Math.max(igpuPct, dgpuStats.pct) : dgpuStats.pct;
+                if (dgpuStats.pct >= (igpuPct ?? 0) && dgpuStats.tempC !== null)
+                    gpuTempC = dgpuStats.tempC;
+            } else if (igpuPct !== null) {
+                gpuPct = igpuPct;
+            }
+
+            // Battery
+            const batRaw = batCapText ? Number.parseInt(batCapText.trim(), 10) : NaN;
+            const batteryPct = Number.isFinite(batRaw)
+                ? Math.min(100, Math.max(0, batRaw))
+                : null;
+            const batteryStatus = batStatusText?.trim() ?? null;
+
+            const ramPct = mem?.ramPct ?? 0;
+            const swapPct = mem?.swapPct ?? null;
+            const dgpuPct = dgpuStats?.pct ?? (dgpuPresent ? 0 : null);
+            const diskPct = diskInfo?.pct ?? null;
+
+            if (hasCpuBaseline)
+                pushHistoryValue(this._history.cpu, cpuPct);
+            pushHistoryValue(this._history.ram, ramPct);
+            pushHistoryValue(this._history.gpu, gpuPct);
+            if (igpuPct !== null)
+                pushHistoryValue(this._history.igpu, igpuPct);
+            if (dgpuPresent)
+                pushHistoryValue(this._history.dgpu, dgpuActive ? (dgpuPct ?? 0) : 0);
+            if (diskPct !== null)
+                pushHistoryValue(this._history.disk, diskPct);
+            if (swapPct !== null)
+                pushHistoryValue(this._history.swap, swapPct);
+            if (hasNetBaseline) {
+                pushHistoryValue(this._history.netRx, netRxBps);
+                pushHistoryValue(this._history.netTx, netTxBps);
+            }
+            if (batteryPct !== null)
+                pushHistoryValue(this._history.battery, batteryPct);
+
+            const snapshot = {
+                cpuPct,
+                cpuTempC,
+                ramPct,
+                ramUsedGiB: mem?.ramUsedGiB ?? 0,
+                ramTotalGiB: mem?.ramTotalGiB ?? 0,
+                swapPct,
+                swapUsedGiB: mem?.swapUsedGiB ?? 0,
+                swapTotalGiB: mem?.swapTotalGiB ?? 0,
+                gpuPct,
+                gpuTempC,
+                igpuPct,
+                igpuTempC,
+                dgpuPresent,
+                dgpuActive,
+                dgpuPct,
+                dgpuMemUsedMB: dgpuStats?.memUsedMB ?? null,
+                dgpuMemTotalMB: dgpuStats?.memTotalMB ?? null,
+                dgpuTempC: dgpuStats?.tempC ?? null,
+                diskPct,
+                diskUsedGiB: diskInfo ? diskInfo.usedBytes / (1024 ** 3) : 0,
+                diskTotalGiB: diskInfo ? diskInfo.totalBytes / (1024 ** 3) : 0,
+                netRxBps,
+                netTxBps,
+                batteryPct,
+                batteryStatus,
+                history: {
+                    cpu: this._history.cpu.slice(),
+                    ram: this._history.ram.slice(),
+                    gpu: this._history.gpu.slice(),
+                    igpu: this._history.igpu.slice(),
+                    dgpu: this._history.dgpu.slice(),
+                    disk: this._history.disk.slice(),
+                    swap: this._history.swap.slice(),
+                    netRx: this._history.netRx.slice(),
+                    netTx: this._history.netTx.slice(),
+                    battery: this._history.battery.slice(),
+                },
+            };
+
+            this._lastSnapshot = snapshot;
+            for (const listener of this._listeners)
+                listener(snapshot);
+        } finally {
+            this._sampling = false;
+        }
+    }
+}

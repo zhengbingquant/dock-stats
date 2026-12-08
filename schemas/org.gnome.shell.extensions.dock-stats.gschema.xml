@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.dock-stats" path="/org/gnome/shell/extensions/dock-stats/">
+    <key name="expanded" type="b">
+      <default>false</default>
+      <summary>Extended stats mode</summary>
+      <description>Whether the dock stats panel shows the extended set of system metrics.</description>
+    </key>
+    <key name="show-graphs" type="b">
+      <default>true</default>
+      <summary>Show rolling usage graphs</summary>
+      <description>Render mini rolling sparkline area graphs below each metric instead of flat progress bars.</description>
+    </key>
+    <key name="refresh-interval" type="i">
+      <range min="1" max="10"/>
+      <default>2</default>
+      <summary>Refresh interval (seconds)</summary>
+      <description>How often system stats are sampled.</description>
+    </key>
+    <key name="show-cpu-temp" type="b">
+      <default>true</default>
+      <summary>Show CPU temperature</summary>
+      <description>Display CPU package temperature in extended mode.</description>
+    </key>
+    <key name="show-disk" type="b">
+      <default>true</default>
+      <summary>Show disk usage</summary>
+      <description>Display root filesystem usage in extended mode.</description>
+    </key>
+    <key name="show-net" type="b">
+      <default>true</default>
+      <summary>Show network throughput</summary>
+      <description>Display download and upload speeds in extended mode.</description>
+    </key>
+    <key name="show-battery" type="b">
+      <default>true</default>
+      <summary>Show battery percentage</summary>
+      <description>Display laptop battery level in extended mode when a battery is present.</description>
+    </key>
+    <key name="show-swap" type="b">
+      <default>false</default>
+      <summary>Show swap usage</summary>
+      <description>Display swap memory usage in extended mode when swap is configured.</description>
+    </key>
+  </schema>
+</schemalist>

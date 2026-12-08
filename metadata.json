@@ -1,0 +1,13 @@
+{
+  "uuid": "dock-stats@zbq",
+  "name": "Dock Stats",
+  "description": "Minimal system usage monitor (CPU, RAM, GPU, Disk, Net, Temp) integrated inside the Ubuntu Dock with an extend/minimize toggle.",
+  "shell-version": [
+    "48",
+    "49",
+    "50"
+  ],
+  "version": 1,
+  "settings-schema": "org.gnome.shell.extensions.dock-stats",
+  "gettext-domain": "dock-stats"
+}
