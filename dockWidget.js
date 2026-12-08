@@ -12,9 +12,11 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {
     MAX_HISTORY,
     formatDurationCompact,
+    formatEnergyCompact,
     formatGiBPairCompact,
     formatPowerCompact,
     formatRateCompact,
+    formatSecondsDuration,
 } from './metrics.js';
 
 const TOOLTIP_DELAY_MS = 180;
@@ -194,6 +196,7 @@ class StatMetricRow extends St.BoxLayout {
         badgeText = null,
         valueText,
         pct = null,
+        levelOverride = null,
         history = null,
         secondaryHistory = null,
         maxValue = 100,
@@ -217,7 +220,7 @@ class StatMetricRow extends St.BoxLayout {
         else
             this._valueLabel.remove_style_class_name('net');
 
-        const lvl = idle ? 'level-idle' : levelClassForPercent(pct);
+        const lvl = idle ? 'level-idle' : (levelOverride ?? levelClassForPercent(pct));
         this._levelClass = lvl;
         this._idle = idle;
         updateLevelClasses(this._valueLabel, lvl);
@@ -539,9 +542,9 @@ class DockStatsWidget extends St.BoxLayout {
         this._batRow = new StatMetricRow({
             label: 'BAT',
             showBar: false,
-            showGraph: false,
-            allowGraph: false,
+            showGraph: showGraphs,
             compact: isHorizontal,
+            graphColor: [0.98, 0.76, 0.25],
         });
 
         this._dgpuRow.visible = false;
@@ -663,6 +666,10 @@ class DockStatsWidget extends St.BoxLayout {
         const sysMonItem = new PopupMenu.PopupMenuItem('Open System Monitor');
         sysMonItem.connect('activate', () => this._openSystemMonitor());
         this._menu.addMenuItem(sysMonItem);
+
+        const sessionsItem = new PopupMenu.PopupMenuItem('Power Session Records…');
+        sessionsItem.connect('activate', () => this._onOpenPrefs?.());
+        this._menu.addMenuItem(sessionsItem);
 
         const prefsItem = new PopupMenu.PopupMenuItem('Dock Stats Settings');
         prefsItem.connect('activate', () => this._onOpenPrefs?.());
@@ -957,31 +964,53 @@ class DockStatsWidget extends St.BoxLayout {
                 this._netRow.visible = false;
             }
 
-            if (showBat && s.batteryPct !== null) {
+            if (showBat && (s.batteryPct !== null || s.systemPowerW !== null)) {
                 this._batRow.visible = true;
-                let batTag = '';
-                if (s.batteryStatus === 'Charging')
-                    batTag = 'CHRG';
-                else if (s.batteryStatus === 'Full')
-                    batTag = 'FULL';
-                else if (s.batteryTimeMin)
-                    batTag = formatDurationCompact(s.batteryTimeMin);
+                const rowLabel = s.batteryPct !== null ? 'BAT' : 'PWR';
+                let batBadge = null;
+                if (s.batteryPct !== null) {
+                    batBadge = s.batteryStatus === 'Charging'
+                        ? `+${s.batteryPct}%`
+                        : `${s.batteryPct}%`;
+                }
 
-                let powerSub = null;
+                let powerVal = '0.0W';
                 if (s.batteryStatus === 'Charging' && s.batteryPowerW !== null && s.batteryPowerW > 0.1)
-                    powerSub = formatPowerCompact(s.batteryPowerW, {charging: true});
+                    powerVal = formatPowerCompact(s.batteryPowerW, {charging: true});
                 else if (s.batteryStatus === 'Discharging' && s.batteryPowerW !== null && s.batteryPowerW > 0.1)
-                    powerSub = formatPowerCompact(s.batteryPowerW);
+                    powerVal = formatPowerCompact(s.batteryPowerW);
                 else if (s.systemPowerW !== null && s.systemPowerW > 0.1)
-                    powerSub = formatPowerCompact(s.systemPowerW, {estimated: s.powerEstimated});
-                else
-                    powerSub = 'AC · 0W';
+                    powerVal = formatPowerCompact(s.systemPowerW, {estimated: s.powerEstimated});
+                else if (s.batteryPct !== null)
+                    powerVal = '0.0W';
+
+                let powerLevel = 'level-low';
+                if (s.batteryStatus === 'Discharging' && s.batteryPct !== null) {
+                    if (s.batteryPct <= 15)
+                        powerLevel = 'level-high';
+                    else if (s.batteryPct <= 30)
+                        powerLevel = 'level-mid';
+                }
+
+                const pwrHist = hist.power ?? [];
+                let peakPwr = 25;
+                for (const v of pwrHist) {
+                    if (v > peakPwr)
+                        peakPwr = v;
+                }
 
                 this._batRow.setMetric({
-                    badgeText: batTag || null,
-                    valueText: `${s.batteryPct}%`,
-                    pct: s.batteryPct,
-                    subText: powerSub,
+                    label: rowLabel,
+                    badgeText: batBadge,
+                    valueText: powerVal,
+                    pct: null,
+                    levelOverride: powerLevel,
+                    history: pwrHist,
+                    maxValue: peakPwr * 1.15,
+                    subText: Number.isFinite(s.sessionTotalWh)
+                        ? `Σ ${formatEnergyCompact(s.sessionTotalWh)}`
+                        : null,
+                    isNet: powerVal.length >= 6,
                 });
             } else {
                 this._batRow.visible = false;
@@ -1055,6 +1084,18 @@ class DockStatsWidget extends St.BoxLayout {
                 pwrDetail = ` · Compute ${formatPowerCompact(s.systemPowerW, {estimated: s.powerEstimated})}`;
             }
             lines.push(`Battery: ${s.batteryPct}% (${batStatus}${pwrDetail})`);
+        } else if (s.systemPowerW !== null) {
+            lines.push(`Power: ${formatPowerCompact(s.systemPowerW, {estimated: s.powerEstimated})}`);
+        }
+        if (Number.isFinite(s.sessionTotalWh)) {
+            const dur = formatSecondsDuration(s.sessionActiveSec ?? 0);
+            const avg = formatPowerCompact(s.sessionAvgW ?? 0);
+            const peak = formatPowerCompact(s.sessionPeakW ?? 0);
+            lines.push(`Session: ${formatEnergyCompact(s.sessionTotalWh)} (${dur} · avg ${avg} · peak ${peak})`);
+            if (Number.isFinite(s.previousSessionWh)) {
+                const prevDur = formatSecondsDuration(s.previousSessionSec ?? 0);
+                lines.push(`Prev session: ${formatEnergyCompact(s.previousSessionWh)} (${prevDur})`);
+            }
         }
         lines.push(this._expanded ? 'Click arrow to minimize' : 'Click arrow to extend');
 

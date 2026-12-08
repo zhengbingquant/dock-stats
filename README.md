@@ -14,10 +14,10 @@ Built for **GNOME Shell 48 / 49 / 50** (tested on Ubuntu 26.04 LTS Wayland).
 
 - **Native In-Dock Footprint** — Sits cleanly inside the Ubuntu Dock right above the *Show Apps* icon without overlapping open windows or altering desktop workarea margins.
 - **Extend / Minimize Arrow Toggle** — Click the top chevron arrow (or click anywhere on the minimized card) to expand or collapse detailed telemetry inside the dock. State persists via GSettings.
-- **Task-Manager-Style Rolling Graphs** — Displays a 32-sample Cairo area sparkline under CPU, RAM, GPU, Disk, and Network metrics at a crisp **500 ms** default refresh rate (configurable from 250 ms to 5000 ms), with an optional fallback to compact progress bars in Preferences.
-- **Battery & Live Power Calculation** — Replaces flat battery graphs with a real-time **Wattage (`W`) readout** (`BAT*/power_now` or `current_now × voltage_now` when discharging/charging, and live APU + active dGPU compute draw when on AC Full), plus remaining/charge time estimates in the hover tooltip.
+- **Task-Manager-Style Rolling Graphs** — Displays a 32-sample Cairo area sparkline under CPU, RAM, GPU, Disk, Network, and Power metrics at a crisp **500 ms** default refresh rate (configurable from 250 ms to 5000 ms), with an optional fallback to compact progress bars in Preferences.
+- **Live Power Graph & Per-Session Energy Records** — Plots real-time system wattage (`W`) from `BAT*/power_now` (or `current_now × voltage_now`, plus APU/active dGPU compute fallback on AC Full) and integrates cumulative energy used (`Wh`) per computer boot/login session into `~/.local/share/dock-stats/sessions.json` (with suspend-gap clamping). Inspect current and past session records directly in the hover tooltip or in the **Power Sessions** Preferences tab.
 - **Hybrid GPU & Battery Friendly** — Reads AMD/DRM `gpu_busy_percent` via sysfs and checks NVIDIA `power/runtime_status` before running `nvidia-smi` (throttled to at most once per second while active). Runtime-suspended (`D3cold`) discrete GPUs are never woken just for polling, and an idle 35-second backoff prevents `nvidia-smi` from keeping a recently woken dGPU from returning to sleep.
-- **Hover Tooltip & Context Menu** — Hover over the dock card for exact numbers (`GiB`, temperatures, transfer rates, battery state). Right-click for quick actions (*Extend/Minimize*, *Refresh Now*, *Open System Monitor*, *Settings*) or middle-click to launch `resources` / System Monitor.
+- **Hover Tooltip & Context Menu** — Hover over the dock card for exact numbers (`GiB`, temperatures, transfer rates, battery/power state, and session `Wh` totals). Right-click for quick actions (*Extend/Minimize*, *Refresh Now*, *Open System Monitor*, *Power Session Records…*, *Dock Stats Settings*) or middle-click to launch `resources` / System Monitor.
 - **Orientation & Theme Adaptive** — Automatically switches layout between vertical (`LEFT`/`RIGHT`) and horizontal (`TOP`/`BOTTOM`) dock positions, and adapts text/contrast when a light dock background is detected.
 
 ---
@@ -41,7 +41,7 @@ Built for **GNOME Shell 48 / 49 / 50** (tested on Ubuntu 26.04 LTS Wayland).
 | **DSK** | `Gio.File` filesystem query on `/` | Hidden | Root `/` `%` + `used/total GiB` + graph | Emerald (`#38d19e`) |
 | **SWP** | `/proc/meminfo` (`SwapTotal`, `SwapFree`) *(opt-in in Settings)* | Hidden | Swap `%` + `used/total GiB` + graph | Slate (`#94b0d6`) |
 | **NET** | `/proc/net/dev` (excludes `lo`, `veth*`, `docker*`) | Hidden | Live `↓` RX + `↑` TX rates + auto-scaled dual-trace graph | Pink `↓` / Blue dashed `↑` |
-| **BAT** | `/sys/class/power_supply/BAT*` (`power_now`, `current_now`, `voltage_now`, `energy_now`) + APU/dGPU power fallback | Hidden | Battery `%` + `CHRG` / `FULL` / time badge + live `W` power readout *(no graph)* | — |
+| **BAT / PWR** | `/sys/class/power_supply/BAT*` (`power_now`, `current_now`, `voltage_now`, `energy_now`) + APU/dGPU power fallback | Hidden | Battery `%` badge + live `W` power usage + auto-scaled `W` graph + session total (`Σ Wh`) | Gold (`#fabf40`) |
 
 ---
 
@@ -72,17 +72,21 @@ cd dock-stats
 - **Left-click anywhere on the card (when minimized)** — Quickly extend the stats view.
 - **Hover** — Displays a floating tooltip beside the dock with exact temperatures, memory capacity, GPU power state, disk usage, and live network speeds.
 - **Middle-click** — Launches your installed system monitor (`resources`, `gnome-system-monitor`, or `mission-center`).
-- **Right-click** — Opens the context menu (*Extend/Minimize Stats*, *Refresh Now*, *Open System Monitor*, *Dock Stats Settings*).
+- **Right-click** — Opens the context menu (*Extend/Minimize Stats*, *Refresh Now*, *Open System Monitor*, *Power Session Records…*, *Dock Stats Settings*).
 
 ---
 
 ## Configuration
 
-Open the preferences window via right-click → **Dock Stats Settings**, or from a terminal:
+Open the preferences window via right-click → **Power Session Records…** or **Dock Stats Settings**, or from a terminal:
 
 ```bash
 gnome-extensions prefs dock-stats@zbq
 ```
+
+The Preferences window provides two tabs:
+- **Display** — Adjust refresh rate (`refresh-interval-ms`), toggle rolling graphs vs flat bars, and enable/disable individual extended rows.
+- **Power Sessions** — View active and past computer session energy records (`Wh` total, active time, average/peak `W`, battery vs compute split) stored in `~/.local/share/dock-stats/sessions.json`, or clear past records.
 
 Available settings (`org.gnome.shell.extensions.dock-stats`):
 
@@ -94,7 +98,7 @@ Available settings (`org.gnome.shell.extensions.dock-stats`):
 | `show-cpu-temp` | `true` | Show CPU and GPU thermal badges in extended mode |
 | `show-disk` | `true` | Show root `/` disk utilization in extended mode |
 | `show-net` | `true` | Show live download/upload throughput in extended mode |
-| `show-battery` | `true` | Show battery percentage and live power usage (`W`) when present |
+| `show-battery` | `true` | Show battery percentage, live power graph (`W`), and session energy total (`Wh`) |
 | `show-swap` | `false` | Show swap memory usage in extended mode when configured |
 
 ---

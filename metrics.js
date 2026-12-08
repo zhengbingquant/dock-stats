@@ -288,6 +288,213 @@ export function formatPowerCompact(watts, {charging = false, estimated = false} 
 }
 
 /**
+ * Format energy in Watt-hours concisely (e.g. "0.42Wh", "12.4Wh", "128Wh").
+ *
+ * @param {number|null} wh
+ * @returns {string}
+ */
+export function formatEnergyCompact(wh) {
+    if (!Number.isFinite(wh) || wh < 0)
+        return '0.00Wh';
+    if (wh < 10)
+        return `${wh.toFixed(2)}Wh`;
+    if (wh < 100)
+        return `${wh.toFixed(1)}Wh`;
+    return `${Math.round(wh)}Wh`;
+}
+
+/**
+ * Format duration in seconds into a readable string (e.g. "42s", "15m", "2h 07m").
+ *
+ * @param {number} seconds
+ * @returns {string}
+ */
+export function formatSecondsDuration(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0)
+        return '0s';
+    const total = Math.round(seconds);
+    if (total < 60)
+        return `${total}s`;
+    const mins = Math.floor(total / 60);
+    if (mins < 60)
+        return `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
+export function getSessionStorePath() {
+    return GLib.build_filenamev([GLib.get_user_data_dir(), 'dock-stats', 'sessions.json']);
+}
+
+export function detectSystemSessionId() {
+    const bootId = readSmallFileSync('/proc/sys/kernel/random/boot_id') || 'unknown-boot';
+    let sessionId = readSmallFileSync('/proc/self/sessionid');
+    if (!sessionId || sessionId === '4294967295')
+        sessionId = GLib.getenv('XDG_SESSION_ID') || '0';
+    return {
+        bootId,
+        sessionId,
+        sessionKey: `${bootId}:${sessionId}`,
+    };
+}
+
+export function loadSessionStore(storePath = getSessionStorePath()) {
+    const raw = readSmallFileSync(storePath);
+    if (!raw)
+        return {version: 1, clearedSeq: 0, sessions: []};
+    try {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.sessions)) {
+            return {
+                version: 1,
+                clearedSeq: Number.isFinite(parsed.clearedSeq) ? parsed.clearedSeq : 0,
+                sessions: parsed.sessions,
+            };
+        }
+    } catch {
+        // Ignore corrupted store and start fresh
+    }
+    return {version: 1, clearedSeq: 0, sessions: []};
+}
+
+export function saveSessionStore(storePath, data) {
+    try {
+        const dirPath = GLib.path_get_dirname(storePath);
+        GLib.mkdir_with_parents(dirPath, 0o755);
+        const file = Gio.File.new_for_path(storePath);
+        const payload = JSON.stringify(data, null, 2);
+        file.replace_contents(
+            new TextEncoder().encode(payload),
+            null,
+            false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION,
+            null
+        );
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export function clearSessionHistory(storePath = getSessionStorePath(), keepCurrentId = null) {
+    const data = loadSessionStore(storePath);
+    const kept = keepCurrentId
+        ? data.sessions.filter(s => s.id === keepCurrentId)
+        : [];
+    const next = {
+        version: 1,
+        clearedSeq: (data.clearedSeq ?? 0) + 1,
+        sessions: kept,
+    };
+    saveSessionStore(storePath, next);
+    return next;
+}
+
+/**
+ * Tracks cumulative energy (Wh) per Linux boot/login session and persists records to disk.
+ */
+export class SessionPowerTracker {
+    constructor({
+        storePath = getSessionStorePath(),
+        sessionInfo = detectSystemSessionId(),
+        maxSessions = 100,
+    } = {}) {
+        this._storePath = storePath;
+        this._maxSessions = maxSessions;
+        this._data = loadSessionStore(storePath);
+        this._knownClearedSeq = this._data.clearedSeq ?? 0;
+        this._dirty = false;
+        this._lastSaveUs = 0;
+
+        let existing = this._data.sessions.find(s => s.id === sessionInfo.sessionKey);
+        if (!existing) {
+            const nowIso = new Date().toISOString();
+            existing = {
+                id: sessionInfo.sessionKey,
+                bootId: sessionInfo.bootId,
+                sessionId: sessionInfo.sessionId,
+                startedAt: nowIso,
+                endedAt: nowIso,
+                activeSeconds: 0,
+                totalWh: 0,
+                batteryWh: 0,
+                computeWh: 0,
+                peakPowerW: 0,
+                avgPowerW: 0,
+            };
+            this._data.sessions.push(existing);
+            if (this._data.sessions.length > this._maxSessions)
+                this._data.sessions.splice(0, this._data.sessions.length - this._maxSessions);
+            this._dirty = true;
+            this.flush();
+        }
+        this._current = existing;
+    }
+
+    get current() {
+        return this._current;
+    }
+
+    get previous() {
+        const idx = this._data.sessions.indexOf(this._current);
+        if (idx > 0)
+            return this._data.sessions[idx - 1];
+        return null;
+    }
+
+    get sessionCount() {
+        return this._data.sessions.length;
+    }
+
+    recordSample({elapsedSec, usedPowerW = 0, source = 'compute', nowUs = GLib.get_monotonic_time()}) {
+        // Clamp per-tick delta to prevent sleep/suspend downtime from inflating energy totals
+        const dt = Math.min(Math.max(0, elapsedSec), 5.0);
+        if (dt <= 0)
+            return;
+
+        const cur = this._current;
+        cur.activeSeconds += dt;
+        cur.endedAt = new Date().toISOString();
+
+        if (Number.isFinite(usedPowerW) && usedPowerW > 0) {
+            const deltaWh = (usedPowerW * dt) / 3600;
+            cur.totalWh += deltaWh;
+            if (source === 'battery')
+                cur.batteryWh += deltaWh;
+            else
+                cur.computeWh += deltaWh;
+            if (usedPowerW > cur.peakPowerW)
+                cur.peakPowerW = usedPowerW;
+        }
+
+        cur.avgPowerW = cur.activeSeconds > 0
+            ? (cur.totalWh * 3600) / cur.activeSeconds
+            : 0;
+        this._dirty = true;
+
+        if (this._lastSaveUs === 0 || nowUs - this._lastSaveUs >= 30_000_000) {
+            this.flush(nowUs);
+        }
+    }
+
+    flush(nowUs = GLib.get_monotonic_time()) {
+        if (!this._dirty)
+            return;
+        const onDisk = loadSessionStore(this._storePath);
+        if ((onDisk.clearedSeq ?? 0) > this._knownClearedSeq) {
+            this._knownClearedSeq = onDisk.clearedSeq;
+            this._data.clearedSeq = onDisk.clearedSeq;
+            this._data.sessions = [this._current];
+        }
+        if (saveSessionStore(this._storePath, this._data)) {
+            this._dirty = false;
+            this._lastSaveUs = nowUs;
+        }
+    }
+}
+
+/**
  * Format duration in minutes compactly (e.g. "3h20m" or "45m").
  *
  * @param {number|null} minutes
@@ -405,7 +612,7 @@ function readSmallFileSync(path) {
  * runtime-suspended discrete GPUs on hybrid laptops.
  */
 export class MetricsMonitor {
-    constructor() {
+    constructor({sessionTracker = null} = {}) {
         this._listeners = new Set();
         this._timerId = 0;
         this._warmTimerId = 0;
@@ -420,7 +627,9 @@ export class MetricsMonitor {
         this._prevCpu = null;
         this._prevNet = null;
         this._prevNetTimeUs = 0;
+        this._lastPowerTimeUs = 0;
         this._lastSnapshot = null;
+        this._sessionTracker = sessionTracker ?? new SessionPowerTracker();
         this._history = {
             cpu: [],
             ram: [],
@@ -431,6 +640,7 @@ export class MetricsMonitor {
             swap: [],
             netRx: [],
             netTx: [],
+            power: [],
         };
 
         this._hardware = this._discoverHardware();
@@ -615,11 +825,13 @@ export class MetricsMonitor {
             this._cancellable = null;
         }
         this._sampling = false;
+        this._sessionTracker?.flush();
     }
 
     destroy() {
         this._listeners.clear();
         this.stop();
+        this._sessionTracker?.flush();
     }
 
     async _sample() {
@@ -786,21 +998,42 @@ export class MetricsMonitor {
             const apuPowerUw = parseOptInt(apuPowerText);
             const apuPowerW = apuPowerUw !== null ? apuPowerUw / 1_000_000 : null;
             const dgpuPowerW = dgpuActive ? (dgpuStats?.powerW ?? null) : null;
+            const computePowerW = (apuPowerW !== null || dgpuPowerW !== null)
+                ? (apuPowerW ?? 0) + (dgpuPowerW ?? 0)
+                : null;
+
             let systemPowerW = null;
             let powerEstimated = false;
             if (batteryPowerW !== null && batteryPowerW > 0.1) {
                 systemPowerW = batteryPowerW;
-            } else if (apuPowerW !== null || dgpuPowerW !== null) {
-                systemPowerW = (apuPowerW ?? 0) + (dgpuPowerW ?? 0);
+            } else if (computePowerW !== null) {
+                systemPowerW = computePowerW;
                 powerEstimated = true;
             } else if (batteryPowerW !== null) {
                 systemPowerW = batteryPowerW;
             }
 
+            // Integrate active computer power usage (Wh) into current session record
+            const sampleNowUs = GLib.get_monotonic_time();
+            if (this._lastPowerTimeUs > 0) {
+                const powerElapsedSec = (sampleNowUs - this._lastPowerTimeUs) / 1_000_000;
+                const isDischarging = batteryStatus === 'Discharging' && batteryPowerW !== null && batteryPowerW > 0;
+                const usedPowerW = isDischarging ? batteryPowerW : (computePowerW ?? 0);
+                const powerSource = isDischarging ? 'battery' : 'compute';
+                this._sessionTracker.recordSample({
+                    elapsedSec: powerElapsedSec,
+                    usedPowerW,
+                    source: powerSource,
+                    nowUs: sampleNowUs,
+                });
+            }
+            this._lastPowerTimeUs = sampleNowUs;
+
             const ramPct = mem?.ramPct ?? 0;
             const swapPct = mem?.swapPct ?? null;
             const dgpuPct = dgpuStats?.pct ?? (dgpuPresent ? 0 : null);
             const diskPct = diskInfo?.pct ?? null;
+            const graphPowerW = systemPowerW ?? 0;
 
             if (hasCpuBaseline)
                 pushHistoryValue(this._history.cpu, cpuPct);
@@ -818,6 +1051,11 @@ export class MetricsMonitor {
                 pushHistoryValue(this._history.netRx, netRxBps);
                 pushHistoryValue(this._history.netTx, netTxBps);
             }
+            if (systemPowerW !== null)
+                pushHistoryValue(this._history.power, graphPowerW);
+
+            const curSession = this._sessionTracker.current;
+            const prevSession = this._sessionTracker.previous;
 
             const snapshot = {
                 cpuPct,
@@ -850,6 +1088,13 @@ export class MetricsMonitor {
                 batteryTimeMin,
                 systemPowerW,
                 powerEstimated,
+                sessionTotalWh: curSession.totalWh,
+                sessionAvgW: curSession.avgPowerW,
+                sessionPeakW: curSession.peakPowerW,
+                sessionActiveSec: curSession.activeSeconds,
+                previousSessionWh: prevSession?.totalWh ?? null,
+                previousSessionSec: prevSession?.activeSeconds ?? null,
+                sessionCount: this._sessionTracker.sessionCount,
                 history: {
                     cpu: this._history.cpu.slice(),
                     ram: this._history.ram.slice(),
@@ -860,6 +1105,7 @@ export class MetricsMonitor {
                     swap: this._history.swap.slice(),
                     netRx: this._history.netRx.slice(),
                     netTx: this._history.netTx.slice(),
+                    power: this._history.power.slice(),
                 },
             };
 

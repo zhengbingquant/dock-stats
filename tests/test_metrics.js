@@ -1,14 +1,20 @@
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 import {
     MAX_HISTORY,
     MetricsMonitor,
+    SessionPowerTracker,
+    clearSessionHistory,
     computeBatteryPower,
     computeCpuUsage,
     formatDurationCompact,
+    formatEnergyCompact,
     formatGiBPairCompact,
     formatPowerCompact,
     formatRateCompact,
+    formatSecondsDuration,
+    loadSessionStore,
     parseMemInfo,
     parseNetDev,
     parseNvidiaSmiCsv,
@@ -109,6 +115,11 @@ assertEqual(formatPowerCompact(42.5, {charging: true}), '+42.5W', 'formatPowerCo
 assertEqual(formatPowerCompact(24.52, {estimated: true}), '~24.5W', 'formatPowerCompact estimated');
 assertEqual(formatDurationCompact(200), '3h20m', 'formatDurationCompact');
 assertEqual(formatDurationCompact(45), '45m', 'formatDurationCompact <1h');
+assertEqual(formatEnergyCompact(0.425), '0.42Wh', 'formatEnergyCompact <10');
+assertEqual(formatEnergyCompact(12.44), '12.4Wh', 'formatEnergyCompact <100');
+assertEqual(formatEnergyCompact(128.4), '128Wh', 'formatEnergyCompact >=100');
+assertEqual(formatSecondsDuration(45), '45s', 'formatSecondsDuration s');
+assertEqual(formatSecondsDuration(7620), '2h 7m', 'formatSecondsDuration hm');
 
 // 5b. Rolling history ring buffer
 const hist = [];
@@ -118,9 +129,51 @@ assertEqual(hist.length, MAX_HISTORY, 'history length bounded by MAX_HISTORY');
 assertEqual(hist[0], 6, 'history drops oldest entries');
 assertEqual(hist[hist.length - 1], MAX_HISTORY + 5, 'history keeps newest entry');
 
-// 6. Live async MetricsMonitor smoke check (wait for 2nd sample so CPU/history populate)
+// 5c. SessionPowerTracker persistence, sleep clamping, and history clearing
+const tmpDir = GLib.dir_make_tmp('dock-stats-test-XXXXXX');
+const tmpStorePath = GLib.build_filenamev([tmpDir, 'sessions.json']);
+
+const tracker1 = new SessionPowerTracker({
+    storePath: tmpStorePath,
+    sessionInfo: {bootId: 'bootA', sessionId: '1', sessionKey: 'bootA:1'},
+});
+// 3600s elapsed should be clamped to 5s (suspend guard); 36W * 5s / 3600 = 0.05Wh
+tracker1.recordSample({elapsedSec: 3600, usedPowerW: 36, source: 'battery', nowUs: 1_000_000});
+assertClose(tracker1.current.activeSeconds, 5, 0.001, 'sleep gap clamped to 5s');
+assertClose(tracker1.current.totalWh, 0.05, 0.0001, 'clamped Wh integration');
+assertClose(tracker1.current.batteryWh, 0.05, 0.0001, 'batteryWh integration');
+tracker1.recordSample({elapsedSec: 2, usedPowerW: 18, source: 'compute', nowUs: 3_000_000});
+assertClose(tracker1.current.computeWh, 0.01, 0.0001, 'computeWh integration');
+assertClose(tracker1.current.peakPowerW, 36, 0.001, 'peakPowerW');
+tracker1.flush(40_000_000);
+
+// Resuming same session resumes totals
+const tracker1Reload = new SessionPowerTracker({
+    storePath: tmpStorePath,
+    sessionInfo: {bootId: 'bootA', sessionId: '1', sessionKey: 'bootA:1'},
+});
+assertClose(tracker1Reload.current.totalWh, 0.06, 0.0001, 'resume existing session');
+
+// New login session starts a new record and preserves previous
+const tracker2 = new SessionPowerTracker({
+    storePath: tmpStorePath,
+    sessionInfo: {bootId: 'bootA', sessionId: '2', sessionKey: 'bootA:2'},
+});
+assertEqual(tracker2.sessionCount, 2, 'two sessions recorded');
+assertClose(tracker2.previous.totalWh, 0.06, 0.0001, 'previous session Wh preserved');
+
+clearSessionHistory(tmpStorePath, 'bootA:2');
+const afterClear = loadSessionStore(tmpStorePath);
+assertEqual(afterClear.sessions.length, 1, 'clearSessionHistory removes past sessions');
+assertEqual(afterClear.sessions[0].id, 'bootA:2', 'clearSessionHistory keeps active session');
+
+// 6. Live async MetricsMonitor smoke check using isolated tracker
+const liveTracker = new SessionPowerTracker({
+    storePath: tmpStorePath,
+    sessionInfo: {bootId: 'bootTest', sessionId: '99', sessionKey: 'bootTest:99'},
+});
 const loop = GLib.MainLoop.new(null, false);
-const monitor = new MetricsMonitor();
+const monitor = new MetricsMonitor({sessionTracker: liveTracker});
 let gotSnapshot = null;
 let sampleCount = 0;
 
@@ -139,6 +192,10 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2500, () => {
 loop.run();
 monitor.destroy();
 
+// Clean up temp dir
+Gio.File.new_for_path(tmpStorePath).delete(null);
+Gio.File.new_for_path(tmpDir).delete(null);
+
 if (!gotSnapshot)
     throw new Error('MetricsMonitor did not emit a live snapshot');
 if (gotSnapshot.ramTotalGiB <= 0 || gotSnapshot.ramPct < 0 || gotSnapshot.ramPct > 100)
@@ -147,5 +204,9 @@ if (!Array.isArray(gotSnapshot.history?.ram) || gotSnapshot.history.ram.length <
     throw new Error(`Missing RAM history in snapshot: ${JSON.stringify(gotSnapshot.history)}`);
 if (!Array.isArray(gotSnapshot.history?.cpu) || gotSnapshot.history.cpu.length < 1)
     throw new Error(`Missing CPU history after warm sample: ${JSON.stringify(gotSnapshot.history)}`);
+if (!Array.isArray(gotSnapshot.history?.power) || gotSnapshot.history.power.length < 1)
+    throw new Error(`Missing power history in snapshot: ${JSON.stringify(gotSnapshot.history)}`);
+if (!Number.isFinite(gotSnapshot.sessionTotalWh))
+    throw new Error(`Missing sessionTotalWh in snapshot: ${JSON.stringify(gotSnapshot)}`);
 
-print(`PASS: All metrics unit tests and live sample OK (RAM=${gotSnapshot.ramPct}%, iGPU=${gotSnapshot.igpuPct}%, Disk=${gotSnapshot.diskPct}%, CPU_temp=${gotSnapshot.cpuTempC}C, dGPU_present=${gotSnapshot.dgpuPresent}, dGPU_active=${gotSnapshot.dgpuActive}, hist_cpu=${gotSnapshot.history.cpu.length})`);
+print(`PASS: All metrics and session power tests OK (RAM=${gotSnapshot.ramPct}%, iGPU=${gotSnapshot.igpuPct}%, Disk=${gotSnapshot.diskPct}%, Power=${gotSnapshot.systemPowerW?.toFixed(1)}W, SessionWh=${gotSnapshot.sessionTotalWh.toFixed(4)}Wh, hist_pwr=${gotSnapshot.history.power.length})`);
