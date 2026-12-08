@@ -10,13 +10,13 @@ export default class DockStatsExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._monitor = new MetricsMonitor();
-        this._monitor.setIntervalSeconds(this._settings.get_int('refresh-interval'));
+        this._monitor.setIntervalMs(this._settings.get_int('refresh-interval-ms'));
 
         this._widgets = new Map();
         this._pendingScanId = 0;
 
-        this._intervalChangedId = this._settings.connect('changed::refresh-interval', () => {
-            this._monitor?.setIntervalSeconds(this._settings.get_int('refresh-interval'));
+        this._intervalChangedId = this._settings.connect('changed::refresh-interval-ms', () => {
+            this._monitor?.setIntervalMs(this._settings.get_int('refresh-interval-ms'));
         });
 
         this._uiChildAddedId = Main.uiGroup.connect('child-added', (_parent, actor) => {

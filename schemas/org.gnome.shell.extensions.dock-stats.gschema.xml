@@ -11,11 +11,11 @@
       <summary>Show rolling usage graphs</summary>
       <description>Render mini rolling sparkline area graphs below each metric instead of flat progress bars.</description>
     </key>
-    <key name="refresh-interval" type="i">
-      <range min="1" max="10"/>
-      <default>2</default>
-      <summary>Refresh interval (seconds)</summary>
-      <description>How often system stats are sampled.</description>
+    <key name="refresh-interval-ms" type="i">
+      <range min="250" max="5000"/>
+      <default>500</default>
+      <summary>Refresh interval (milliseconds)</summary>
+      <description>How often system stats are sampled in milliseconds.</description>
     </key>
     <key name="show-cpu-temp" type="b">
       <default>true</default>
@@ -34,8 +34,8 @@
     </key>
     <key name="show-battery" type="b">
       <default>true</default>
-      <summary>Show battery percentage</summary>
-      <description>Display laptop battery level in extended mode when a battery is present.</description>
+      <summary>Show battery percentage and power usage</summary>
+      <description>Display laptop battery level and power draw (Watts) in extended mode when a battery is present.</description>
     </key>
     <key name="show-swap" type="b">
       <default>false</default>

@@ -14,8 +14,9 @@ Built for **GNOME Shell 48 / 49 / 50** (tested on Ubuntu 26.04 LTS Wayland).
 
 - **Native In-Dock Footprint** — Sits cleanly inside the Ubuntu Dock right above the *Show Apps* icon without overlapping open windows or altering desktop workarea margins.
 - **Extend / Minimize Arrow Toggle** — Click the top chevron arrow (or click anywhere on the minimized card) to expand or collapse detailed telemetry inside the dock. State persists via GSettings.
-- **Task-Manager-Style Rolling Graphs** — Displays a 28-sample (~56s at 2s intervals) Cairo area sparkline under each metric, with distinct color coding and an optional fallback to compact progress bars in Preferences.
-- **Hybrid GPU & Battery Friendly** — Reads AMD/DRM `gpu_busy_percent` via sysfs and checks NVIDIA `power/runtime_status` before running `nvidia-smi`. Runtime-suspended (`D3cold`) discrete GPUs are never woken just for polling, and an idle 35-second backoff prevents `nvidia-smi` from keeping a recently woken dGPU from returning to sleep.
+- **Task-Manager-Style Rolling Graphs** — Displays a 32-sample Cairo area sparkline under CPU, RAM, GPU, Disk, and Network metrics at a crisp **500 ms** default refresh rate (configurable from 250 ms to 5000 ms), with an optional fallback to compact progress bars in Preferences.
+- **Battery & Live Power Calculation** — Replaces flat battery graphs with a real-time **Wattage (`W`) readout** (`BAT*/power_now` or `current_now × voltage_now` when discharging/charging, and live APU + active dGPU compute draw when on AC Full), plus remaining/charge time estimates in the hover tooltip.
+- **Hybrid GPU & Battery Friendly** — Reads AMD/DRM `gpu_busy_percent` via sysfs and checks NVIDIA `power/runtime_status` before running `nvidia-smi` (throttled to at most once per second while active). Runtime-suspended (`D3cold`) discrete GPUs are never woken just for polling, and an idle 35-second backoff prevents `nvidia-smi` from keeping a recently woken dGPU from returning to sleep.
 - **Hover Tooltip & Context Menu** — Hover over the dock card for exact numbers (`GiB`, temperatures, transfer rates, battery state). Right-click for quick actions (*Extend/Minimize*, *Refresh Now*, *Open System Monitor*, *Settings*) or middle-click to launch `resources` / System Monitor.
 - **Orientation & Theme Adaptive** — Automatically switches layout between vertical (`LEFT`/`RIGHT`) and horizontal (`TOP`/`BOTTOM`) dock positions, and adapts text/contrast when a light dock background is detected.
 
@@ -40,7 +41,7 @@ Built for **GNOME Shell 48 / 49 / 50** (tested on Ubuntu 26.04 LTS Wayland).
 | **DSK** | `Gio.File` filesystem query on `/` | Hidden | Root `/` `%` + `used/total GiB` + graph | Emerald (`#38d19e`) |
 | **SWP** | `/proc/meminfo` (`SwapTotal`, `SwapFree`) *(opt-in in Settings)* | Hidden | Swap `%` + `used/total GiB` + graph | Slate (`#94b0d6`) |
 | **NET** | `/proc/net/dev` (excludes `lo`, `veth*`, `docker*`) | Hidden | Live `↓` RX + `↑` TX rates + auto-scaled dual-trace graph | Pink `↓` / Blue dashed `↑` |
-| **BAT** | `/sys/class/power_supply/BAT*` *(auto-shown when present)* | Hidden | Battery `%` + `CHRG` / `FULL` badge + graph | Green (`#57d994`) |
+| **BAT** | `/sys/class/power_supply/BAT*` (`power_now`, `current_now`, `voltage_now`, `energy_now`) + APU/dGPU power fallback | Hidden | Battery `%` + `CHRG` / `FULL` / time badge + live `W` power readout *(no graph)* | — |
 
 ---
 
@@ -89,11 +90,11 @@ Available settings (`org.gnome.shell.extensions.dock-stats`):
 | :--- | :--- | :--- |
 | `expanded` | `false` | Whether the extended telemetry rows are visible |
 | `show-graphs` | `true` | Render rolling Cairo sparkline graphs (`false` falls back to thin progress bars) |
-| `refresh-interval` | `2` | Sampling interval in seconds (`1`–`10`) |
+| `refresh-interval-ms` | `500` | Sampling interval in milliseconds (`250`–`5000`; `500 ms` = 2 updates/sec) |
 | `show-cpu-temp` | `true` | Show CPU and GPU thermal badges in extended mode |
 | `show-disk` | `true` | Show root `/` disk utilization in extended mode |
 | `show-net` | `true` | Show live download/upload throughput in extended mode |
-| `show-battery` | `true` | Show battery percentage and status when present |
+| `show-battery` | `true` | Show battery percentage and live power usage (`W`) when present |
 | `show-swap` | `false` | Show swap memory usage in extended mode when configured |
 
 ---

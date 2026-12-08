@@ -33,17 +33,17 @@ export default class DockStatsPreferences extends ExtensionPreferences {
         generalGroup.add(graphsRow);
 
         const intervalRow = new Adw.SpinRow({
-            title: 'Refresh Interval (seconds)',
-            subtitle: 'How frequently CPU, RAM, and GPU usage are sampled.',
+            title: 'Refresh Interval (ms)',
+            subtitle: 'Sampling interval in milliseconds (500 ms = 2 updates/sec).',
             adjustment: new Gtk.Adjustment({
-                lower: 1,
-                upper: 10,
-                step_increment: 1,
-                page_increment: 2,
-                value: settings.get_int('refresh-interval'),
+                lower: 250,
+                upper: 5000,
+                step_increment: 250,
+                page_increment: 500,
+                value: settings.get_int('refresh-interval-ms'),
             }),
         });
-        settings.bind('refresh-interval', intervalRow, 'value', Gio.SettingsBindFlags.DEFAULT);
+        settings.bind('refresh-interval-ms', intervalRow, 'value', Gio.SettingsBindFlags.DEFAULT);
         generalGroup.add(intervalRow);
 
         page.add(generalGroup);
@@ -57,7 +57,7 @@ export default class DockStatsPreferences extends ExtensionPreferences {
             ['show-cpu-temp', 'CPU and GPU Temperatures', 'Show sensor temperatures below usage percentages'],
             ['show-disk', 'Root Disk Usage (/)', 'Show storage utilization percentage and used/total capacity'],
             ['show-net', 'Network Throughput', 'Show live download and upload rates'],
-            ['show-battery', 'Battery Level', 'Show battery percentage and charging state when present'],
+            ['show-battery', 'Battery and Power Usage', 'Show battery level and live power calculation (W) when present'],
             ['show-swap', 'Swap Memory', 'Show swap usage percentage when swap space is configured'],
         ];
 

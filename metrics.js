@@ -2,7 +2,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 const TEXT_DECODER = new TextDecoder();
-export const MAX_HISTORY = 28;
+export const MAX_HISTORY = 32;
 
 /**
  * Append a numeric value to a bounded rolling history array.
@@ -270,10 +270,79 @@ export function formatGiBPairCompact(usedGiB, totalGiB) {
 }
 
 /**
- * Parse nvidia-smi CSV output: "utilization.gpu,memory.used,memory.total,temperature.gpu".
+ * Format power draw in Watts concisely to fit inside a narrow dock column.
+ *
+ * @param {number|null} watts
+ * @param {{charging?: boolean, estimated?: boolean}} [opts]
+ * @returns {string}
+ */
+export function formatPowerCompact(watts, {charging = false, estimated = false} = {}) {
+    if (!Number.isFinite(watts) || watts < 0)
+        return '';
+    const rounded = watts >= 100 ? `${Math.round(watts)}W` : `${watts.toFixed(1)}W`;
+    if (charging)
+        return `+${rounded}`;
+    if (estimated)
+        return `~${rounded}`;
+    return rounded;
+}
+
+/**
+ * Format duration in minutes compactly (e.g. "3h20m" or "45m").
+ *
+ * @param {number|null} minutes
+ * @returns {string}
+ */
+export function formatDurationCompact(minutes) {
+    if (!Number.isFinite(minutes) || minutes <= 0)
+        return '';
+    const total = Math.round(minutes);
+    const hrs = Math.floor(total / 60);
+    const mins = total % 60;
+    if (hrs <= 0)
+        return `${mins}m`;
+    if (mins === 0)
+        return `${hrs}h`;
+    return `${hrs}h${mins}m`;
+}
+
+/**
+ * Compute battery power draw (Watts) and remaining time (minutes) from sysfs values.
+ *
+ * @param {{powerNowUw?: number|null, currentNowUa?: number|null, voltageNowUv?: number|null, energyNowUwh?: number|null, energyFullUwh?: number|null, status?: string|null}} params
+ * @returns {{powerW: number|null, timeRemainingMin: number|null}}
+ */
+export function computeBatteryPower({
+    powerNowUw = null,
+    currentNowUa = null,
+    voltageNowUv = null,
+    energyNowUwh = null,
+    energyFullUwh = null,
+    status = null,
+} = {}) {
+    let powerW = null;
+    if (Number.isFinite(powerNowUw))
+        powerW = Math.abs(powerNowUw) / 1_000_000;
+    else if (Number.isFinite(currentNowUa) && Number.isFinite(voltageNowUv))
+        powerW = (Math.abs(currentNowUa) * Math.abs(voltageNowUv)) / 1_000_000_000_000;
+
+    let timeRemainingMin = null;
+    if (powerW !== null && powerW > 0.1 && Number.isFinite(energyNowUwh) && energyNowUwh > 0) {
+        if (status === 'Discharging') {
+            timeRemainingMin = Math.round(((energyNowUwh / 1_000_000) / powerW) * 60);
+        } else if (status === 'Charging' && Number.isFinite(energyFullUwh) && energyFullUwh > energyNowUwh) {
+            timeRemainingMin = Math.round((((energyFullUwh - energyNowUwh) / 1_000_000) / powerW) * 60);
+        }
+    }
+
+    return {powerW, timeRemainingMin};
+}
+
+/**
+ * Parse nvidia-smi CSV output: "utilization.gpu,memory.used,memory.total,temperature.gpu[,power.draw]".
  *
  * @param {string} text
- * @returns {{pct: number, memUsedMB: number, memTotalMB: number, tempC: number|null}|null}
+ * @returns {{pct: number, memUsedMB: number, memTotalMB: number, tempC: number|null, powerW: number|null}|null}
  */
 export function parseNvidiaSmiCsv(text) {
     if (!text)
@@ -289,6 +358,7 @@ export function parseNvidiaSmiCsv(text) {
     const memUsedMB = Number.parseFloat(parts[1]);
     const memTotalMB = Number.parseFloat(parts[2]);
     const tempC = Number.parseFloat(parts[3]);
+    const powerW = parts.length >= 5 ? Number.parseFloat(parts[4]) : NaN;
     if (!Number.isFinite(pct))
         return null;
 
@@ -297,6 +367,7 @@ export function parseNvidiaSmiCsv(text) {
         memUsedMB: Number.isFinite(memUsedMB) ? memUsedMB : 0,
         memTotalMB: Number.isFinite(memTotalMB) ? memTotalMB : 0,
         tempC: Number.isFinite(tempC) ? Math.round(tempC) : null,
+        powerW: Number.isFinite(powerW) ? powerW : null,
     };
 }
 
@@ -342,8 +413,9 @@ export class MetricsMonitor {
         this._sampling = false;
         this._nvidiaInFlight = false;
         this._nvidiaCooldownUntilUs = 0;
+        this._lastNvidiaQueryUs = 0;
         this._lastNvidiaStats = null;
-        this._intervalSec = 2;
+        this._intervalMs = 500;
 
         this._prevCpu = null;
         this._prevNet = null;
@@ -359,7 +431,6 @@ export class MetricsMonitor {
             swap: [],
             netRx: [],
             netTx: [],
-            battery: [],
         };
 
         this._hardware = this._discoverHardware();
@@ -372,14 +443,20 @@ export class MetricsMonitor {
             amdGpuTempPath: null,
             amdVramUsedPath: null,
             amdVramTotalPath: null,
+            apuPowerPath: null,
             nvidiaStatusPath: null,
             nvidiaAlwaysActive: false,
             nvidiaSmiAvailable: Boolean(GLib.find_program_in_path('nvidia-smi')),
             batteryCapacityPath: null,
             batteryStatusPath: null,
+            batteryPowerPath: null,
+            batteryCurrentPath: null,
+            batteryVoltagePath: null,
+            batteryEnergyNowPath: null,
+            batteryEnergyFullPath: null,
         };
 
-        // Discover hwmon CPU and GPU thermal inputs
+        // Discover hwmon CPU and GPU thermal/power inputs
         const hwmonPriority = {k10temp: 1, coretemp: 1, zenpower: 1, acpitz: 2};
         let bestCpuPriority = 99;
 
@@ -390,15 +467,21 @@ export class MetricsMonitor {
                 continue;
 
             const temp1 = `${base}/temp1_input`;
-            if (!GLib.file_test(temp1, GLib.FileTest.EXISTS))
-                continue;
+            if (GLib.file_test(temp1, GLib.FileTest.EXISTS)) {
+                const prio = hwmonPriority[name];
+                if (prio && prio < bestCpuPriority) {
+                    bestCpuPriority = prio;
+                    hw.cpuTempPath = temp1;
+                } else if (name === 'amdgpu' && !hw.amdGpuTempPath) {
+                    hw.amdGpuTempPath = temp1;
+                }
+            }
 
-            const prio = hwmonPriority[name];
-            if (prio && prio < bestCpuPriority) {
-                bestCpuPriority = prio;
-                hw.cpuTempPath = temp1;
-            } else if (name === 'amdgpu' && !hw.amdGpuTempPath) {
-                hw.amdGpuTempPath = temp1;
+            if (name === 'amdgpu' && !hw.apuPowerPath) {
+                if (GLib.file_test(`${base}/power1_average`, GLib.FileTest.EXISTS))
+                    hw.apuPowerPath = `${base}/power1_average`;
+                else if (GLib.file_test(`${base}/power1_input`, GLib.FileTest.EXISTS))
+                    hw.apuPowerPath = `${base}/power1_input`;
             }
         }
 
@@ -425,14 +508,25 @@ export class MetricsMonitor {
             }
         }
 
-        // Discover laptop battery
+        // Discover laptop battery and power endpoints
         for (const entry of listDirChildrenSync('/sys/class/power_supply')) {
             if (!/^BAT\d+$/.test(entry))
                 continue;
-            const capPath = `/sys/class/power_supply/${entry}/capacity`;
+            const batBase = `/sys/class/power_supply/${entry}`;
+            const capPath = `${batBase}/capacity`;
             if (GLib.file_test(capPath, GLib.FileTest.EXISTS)) {
                 hw.batteryCapacityPath = capPath;
-                hw.batteryStatusPath = `/sys/class/power_supply/${entry}/status`;
+                hw.batteryStatusPath = `${batBase}/status`;
+                if (GLib.file_test(`${batBase}/power_now`, GLib.FileTest.EXISTS))
+                    hw.batteryPowerPath = `${batBase}/power_now`;
+                if (GLib.file_test(`${batBase}/current_now`, GLib.FileTest.EXISTS))
+                    hw.batteryCurrentPath = `${batBase}/current_now`;
+                if (GLib.file_test(`${batBase}/voltage_now`, GLib.FileTest.EXISTS))
+                    hw.batteryVoltagePath = `${batBase}/voltage_now`;
+                if (GLib.file_test(`${batBase}/energy_now`, GLib.FileTest.EXISTS))
+                    hw.batteryEnergyNowPath = `${batBase}/energy_now`;
+                if (GLib.file_test(`${batBase}/energy_full`, GLib.FileTest.EXISTS))
+                    hw.batteryEnergyFullPath = `${batBase}/energy_full`;
                 break;
             }
         }
@@ -457,16 +551,20 @@ export class MetricsMonitor {
             this.stop();
     }
 
-    setIntervalSeconds(seconds) {
-        const clamped = Math.min(10, Math.max(1, Math.round(seconds)));
-        if (clamped === this._intervalSec)
+    setIntervalMs(ms) {
+        const clamped = Math.min(5000, Math.max(250, Math.round(ms)));
+        if (clamped === this._intervalMs)
             return;
-        this._intervalSec = clamped;
+        this._intervalMs = clamped;
         if (this._timerId) {
             GLib.source_remove(this._timerId);
             this._timerId = 0;
             this._ensureRunning();
         }
+    }
+
+    setIntervalSeconds(seconds) {
+        this.setIntervalMs(seconds * 1000);
     }
 
     refreshNow() {
@@ -481,21 +579,26 @@ export class MetricsMonitor {
 
         this._sample().catch(() => {});
         if (!this._prevCpu && !this._warmTimerId) {
-            this._warmTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+            const warmDelay = Math.min(200, Math.max(100, Math.round(this._intervalMs / 2)));
+            this._warmTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, warmDelay, () => {
                 this._warmTimerId = 0;
                 if (this._listeners.size > 0)
                     this._sample().catch(() => {});
                 return GLib.SOURCE_REMOVE;
             });
         }
-        this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, this._intervalSec, () => {
+        const onTick = () => {
             if (this._listeners.size === 0) {
                 this._timerId = 0;
                 return GLib.SOURCE_REMOVE;
             }
             this._sample().catch(() => {});
             return GLib.SOURCE_CONTINUE;
-        });
+        };
+        if (this._intervalMs % 1000 === 0)
+            this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, this._intervalMs / 1000, onTick);
+        else
+            this._timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._intervalMs, onTick);
     }
 
     stop() {
@@ -534,9 +637,15 @@ export class MetricsMonitor {
                 cpuTempText,
                 amdBusyText,
                 amdTempText,
+                apuPowerText,
                 nvidiaStatusText,
                 batCapText,
                 batStatusText,
+                batPowerText,
+                batCurrentText,
+                batVoltageText,
+                batEnergyNowText,
+                batEnergyFullText,
                 diskInfo,
             ] = await Promise.all([
                 readFileTextAsync('/proc/stat', cancellable),
@@ -545,9 +654,15 @@ export class MetricsMonitor {
                 hw.cpuTempPath ? readFileTextAsync(hw.cpuTempPath, cancellable) : Promise.resolve(null),
                 hw.amdGpuBusyPath ? readFileTextAsync(hw.amdGpuBusyPath, cancellable) : Promise.resolve(null),
                 hw.amdGpuTempPath ? readFileTextAsync(hw.amdGpuTempPath, cancellable) : Promise.resolve(null),
+                hw.apuPowerPath ? readFileTextAsync(hw.apuPowerPath, cancellable) : Promise.resolve(null),
                 hw.nvidiaStatusPath ? readFileTextAsync(hw.nvidiaStatusPath, cancellable) : Promise.resolve(null),
                 hw.batteryCapacityPath ? readFileTextAsync(hw.batteryCapacityPath, cancellable) : Promise.resolve(null),
                 hw.batteryStatusPath ? readFileTextAsync(hw.batteryStatusPath, cancellable) : Promise.resolve(null),
+                hw.batteryPowerPath ? readFileTextAsync(hw.batteryPowerPath, cancellable) : Promise.resolve(null),
+                hw.batteryCurrentPath ? readFileTextAsync(hw.batteryCurrentPath, cancellable) : Promise.resolve(null),
+                hw.batteryVoltagePath ? readFileTextAsync(hw.batteryVoltagePath, cancellable) : Promise.resolve(null),
+                hw.batteryEnergyNowPath ? readFileTextAsync(hw.batteryEnergyNowPath, cancellable) : Promise.resolve(null),
+                hw.batteryEnergyFullPath ? readFileTextAsync(hw.batteryEnergyFullPath, cancellable) : Promise.resolve(null),
                 queryFilesystemUsageAsync('/', cancellable),
             ]);
 
@@ -600,15 +715,19 @@ export class MetricsMonitor {
 
             if (!rawDgpuActive) {
                 this._nvidiaCooldownUntilUs = 0;
+                this._lastNvidiaQueryUs = 0;
                 this._lastNvidiaStats = null;
             } else if (nowUs < this._nvidiaCooldownUntilUs) {
                 dgpuStats = this._lastNvidiaStats;
+            } else if (this._lastNvidiaQueryUs > 0 && nowUs - this._lastNvidiaQueryUs < 1_000_000) {
+                dgpuStats = this._lastNvidiaStats;
             } else if (!this._nvidiaInFlight) {
                 this._nvidiaInFlight = true;
+                this._lastNvidiaQueryUs = nowUs;
                 try {
                     const out = await runCommandTextAsync([
                         'nvidia-smi',
-                        '--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu',
+                        '--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw',
                         '--format=csv,noheader,nounits',
                     ], cancellable);
                     dgpuStats = parseNvidiaSmiCsv(out);
@@ -642,12 +761,41 @@ export class MetricsMonitor {
                 gpuPct = igpuPct;
             }
 
-            // Battery
+            // Battery & power calculation
             const batRaw = batCapText ? Number.parseInt(batCapText.trim(), 10) : NaN;
             const batteryPct = Number.isFinite(batRaw)
                 ? Math.min(100, Math.max(0, batRaw))
                 : null;
             const batteryStatus = batStatusText?.trim() ?? null;
+
+            const parseOptInt = txt => {
+                if (!txt)
+                    return null;
+                const val = Number.parseInt(txt.trim(), 10);
+                return Number.isFinite(val) ? val : null;
+            };
+            const {powerW: batteryPowerW, timeRemainingMin: batteryTimeMin} = computeBatteryPower({
+                powerNowUw: parseOptInt(batPowerText),
+                currentNowUa: parseOptInt(batCurrentText),
+                voltageNowUv: parseOptInt(batVoltageText),
+                energyNowUwh: parseOptInt(batEnergyNowText),
+                energyFullUwh: parseOptInt(batEnergyFullText),
+                status: batteryStatus,
+            });
+
+            const apuPowerUw = parseOptInt(apuPowerText);
+            const apuPowerW = apuPowerUw !== null ? apuPowerUw / 1_000_000 : null;
+            const dgpuPowerW = dgpuActive ? (dgpuStats?.powerW ?? null) : null;
+            let systemPowerW = null;
+            let powerEstimated = false;
+            if (batteryPowerW !== null && batteryPowerW > 0.1) {
+                systemPowerW = batteryPowerW;
+            } else if (apuPowerW !== null || dgpuPowerW !== null) {
+                systemPowerW = (apuPowerW ?? 0) + (dgpuPowerW ?? 0);
+                powerEstimated = true;
+            } else if (batteryPowerW !== null) {
+                systemPowerW = batteryPowerW;
+            }
 
             const ramPct = mem?.ramPct ?? 0;
             const swapPct = mem?.swapPct ?? null;
@@ -670,8 +818,6 @@ export class MetricsMonitor {
                 pushHistoryValue(this._history.netRx, netRxBps);
                 pushHistoryValue(this._history.netTx, netTxBps);
             }
-            if (batteryPct !== null)
-                pushHistoryValue(this._history.battery, batteryPct);
 
             const snapshot = {
                 cpuPct,
@@ -692,6 +838,7 @@ export class MetricsMonitor {
                 dgpuMemUsedMB: dgpuStats?.memUsedMB ?? null,
                 dgpuMemTotalMB: dgpuStats?.memTotalMB ?? null,
                 dgpuTempC: dgpuStats?.tempC ?? null,
+                dgpuPowerW,
                 diskPct,
                 diskUsedGiB: diskInfo ? diskInfo.usedBytes / (1024 ** 3) : 0,
                 diskTotalGiB: diskInfo ? diskInfo.totalBytes / (1024 ** 3) : 0,
@@ -699,6 +846,10 @@ export class MetricsMonitor {
                 netTxBps,
                 batteryPct,
                 batteryStatus,
+                batteryPowerW,
+                batteryTimeMin,
+                systemPowerW,
+                powerEstimated,
                 history: {
                     cpu: this._history.cpu.slice(),
                     ram: this._history.ram.slice(),
@@ -709,7 +860,6 @@ export class MetricsMonitor {
                     swap: this._history.swap.slice(),
                     netRx: this._history.netRx.slice(),
                     netTx: this._history.netTx.slice(),
-                    battery: this._history.battery.slice(),
                 },
             };
 

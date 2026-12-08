@@ -9,7 +9,13 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-import {MAX_HISTORY, formatGiBPairCompact, formatRateCompact} from './metrics.js';
+import {
+    MAX_HISTORY,
+    formatDurationCompact,
+    formatGiBPairCompact,
+    formatPowerCompact,
+    formatRateCompact,
+} from './metrics.js';
 
 const TOOLTIP_DELAY_MS = 180;
 
@@ -67,6 +73,7 @@ class StatMetricRow extends St.BoxLayout {
         label,
         showBar = true,
         showGraph = true,
+        allowGraph = true,
         compact = false,
         graphColor = [0.404, 0.831, 0.769],
         secondaryColor = null,
@@ -80,6 +87,7 @@ class StatMetricRow extends St.BoxLayout {
 
         this._showBar = showBar;
         this._showGraph = showGraph;
+        this._allowGraph = allowGraph;
         this._compact = compact;
         this._graphColor = graphColor;
         this._secondaryColor = secondaryColor;
@@ -141,11 +149,11 @@ class StatMetricRow extends St.BoxLayout {
     }
 
     _isVisualVisible() {
-        return this._showGraph || this._showBar;
+        return this._allowGraph ? (this._showGraph || this._showBar) : this._showBar;
     }
 
     _desiredVisualHeight() {
-        if (this._showGraph)
+        if (this._allowGraph && this._showGraph)
             return this._compact ? 14 : 18;
         return this._compact ? 4 : 5;
     }
@@ -236,7 +244,7 @@ class StatMetricRow extends St.BoxLayout {
         cr.paint();
         cr.setOperator(Cairo.Operator.OVER);
 
-        if (this._showGraph)
+        if (this._allowGraph && this._showGraph)
             this._paintSparkGraph(cr, width, height);
         else
             this._paintProgressBar(cr, width, height);
@@ -530,10 +538,10 @@ class DockStatsWidget extends St.BoxLayout {
         });
         this._batRow = new StatMetricRow({
             label: 'BAT',
-            showBar: true,
-            showGraph: showGraphs,
+            showBar: false,
+            showGraph: false,
+            allowGraph: false,
             compact: isHorizontal,
-            graphColor: [0.34, 0.85, 0.58],
         });
 
         this._dgpuRow.visible = false;
@@ -956,11 +964,24 @@ class DockStatsWidget extends St.BoxLayout {
                     batTag = 'CHRG';
                 else if (s.batteryStatus === 'Full')
                     batTag = 'FULL';
+                else if (s.batteryTimeMin)
+                    batTag = formatDurationCompact(s.batteryTimeMin);
+
+                let powerSub = null;
+                if (s.batteryStatus === 'Charging' && s.batteryPowerW !== null && s.batteryPowerW > 0.1)
+                    powerSub = formatPowerCompact(s.batteryPowerW, {charging: true});
+                else if (s.batteryStatus === 'Discharging' && s.batteryPowerW !== null && s.batteryPowerW > 0.1)
+                    powerSub = formatPowerCompact(s.batteryPowerW);
+                else if (s.systemPowerW !== null && s.systemPowerW > 0.1)
+                    powerSub = formatPowerCompact(s.systemPowerW, {estimated: s.powerEstimated});
+                else
+                    powerSub = 'AC · 0W';
+
                 this._batRow.setMetric({
                     badgeText: batTag || null,
                     valueText: `${s.batteryPct}%`,
                     pct: s.batteryPct,
-                    history: hist.battery,
+                    subText: powerSub,
                 });
             } else {
                 this._batRow.visible = false;
@@ -1021,8 +1042,20 @@ class DockStatsWidget extends St.BoxLayout {
         if (s.diskPct !== null)
             lines.push(`Disk /: ${s.diskPct}% (${Math.round(s.diskUsedGiB)} / ${Math.round(s.diskTotalGiB)} GiB)`);
         lines.push(`Net: ↓ ${formatRateCompact(s.netRxBps)}/s  ↑ ${formatRateCompact(s.netTxBps)}/s`);
-        if (s.batteryPct !== null)
-            lines.push(`Battery: ${s.batteryPct}% (${s.batteryStatus ?? 'OK'})`);
+        if (s.batteryPct !== null) {
+            const batStatus = s.batteryStatus ?? 'OK';
+            let pwrDetail = '';
+            if (s.batteryStatus === 'Charging' && s.batteryPowerW !== null && s.batteryPowerW > 0.1) {
+                const dur = s.batteryTimeMin ? ` · ${formatDurationCompact(s.batteryTimeMin)} to full` : '';
+                pwrDetail = ` · ${formatPowerCompact(s.batteryPowerW, {charging: true})}${dur}`;
+            } else if (s.batteryStatus === 'Discharging' && s.batteryPowerW !== null && s.batteryPowerW > 0.1) {
+                const dur = s.batteryTimeMin ? ` · ~${formatDurationCompact(s.batteryTimeMin)} left` : '';
+                pwrDetail = ` · ${formatPowerCompact(s.batteryPowerW)}${dur}`;
+            } else if (s.systemPowerW !== null && s.systemPowerW > 0.1) {
+                pwrDetail = ` · Compute ${formatPowerCompact(s.systemPowerW, {estimated: s.powerEstimated})}`;
+            }
+            lines.push(`Battery: ${s.batteryPct}% (${batStatus}${pwrDetail})`);
+        }
         lines.push(this._expanded ? 'Click arrow to minimize' : 'Click arrow to extend');
 
         this._tooltip.text = lines.join('\n');

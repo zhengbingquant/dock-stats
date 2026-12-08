@@ -3,8 +3,11 @@ import GLib from 'gi://GLib';
 import {
     MAX_HISTORY,
     MetricsMonitor,
+    computeBatteryPower,
     computeCpuUsage,
+    formatDurationCompact,
     formatGiBPairCompact,
+    formatPowerCompact,
     formatRateCompact,
     parseMemInfo,
     parseNetDev,
@@ -66,12 +69,46 @@ assertEqual(formatRateCompact(3.4 * 1024 * 1024), '3.4M', 'formatRateCompact MB'
 assertEqual(formatGiBPairCompact(8.24, 30.13), '8.2/30G', 'formatGiBPairCompact');
 assertEqual(formatGiBPairCompact(12.6, 30.1), '13/30G', 'formatGiBPairCompact >=10');
 
-// 5. nvidia-smi CSV parsing
-const nv = parseNvidiaSmiCsv('42, 1536, 6141, 58');
-assertEqual(nv.pct, 42, 'nv.pct');
-assertEqual(nv.memUsedMB, 1536, 'nv.memUsedMB');
-assertEqual(nv.memTotalMB, 6141, 'nv.memTotalMB');
-assertEqual(nv.tempC, 58, 'nv.tempC');
+// 5. nvidia-smi CSV parsing (4-column and 5-column with power.draw)
+const nv4 = parseNvidiaSmiCsv('42, 1536, 6141, 58');
+assertEqual(nv4.pct, 42, 'nv4.pct');
+assertEqual(nv4.memUsedMB, 1536, 'nv4.memUsedMB');
+assertEqual(nv4.memTotalMB, 6141, 'nv4.memTotalMB');
+assertEqual(nv4.tempC, 58, 'nv4.tempC');
+assertEqual(nv4.powerW, null, 'nv4.powerW');
+
+const nv5 = parseNvidiaSmiCsv('15, 5116, 6141, 49.41, 19.33');
+assertEqual(nv5.pct, 15, 'nv5.pct');
+assertClose(nv5.powerW, 19.33, 0.01, 'nv5.powerW');
+
+const nvNa = parseNvidiaSmiCsv('0, 8, 6141, 43, [N/A]');
+assertEqual(nvNa.powerW, null, 'nvNa.powerW');
+
+// 5a. Battery power & duration calculations
+const batDis = computeBatteryPower({
+    powerNowUw: 14_200_000,
+    energyNowUwh: 42_600_000,
+    energyFullUwh: 55_940_000,
+    status: 'Discharging',
+});
+assertClose(batDis.powerW, 14.2, 0.01, 'batDis.powerW');
+assertEqual(batDis.timeRemainingMin, 180, 'batDis.timeRemainingMin');
+
+const batVi = computeBatteryPower({
+    currentNowUa: 2_500_000,
+    voltageNowUv: 16_000_000,
+    energyNowUwh: 20_000_000,
+    energyFullUwh: 60_000_000,
+    status: 'Charging',
+});
+assertClose(batVi.powerW, 40.0, 0.01, 'batVi.powerW');
+assertEqual(batVi.timeRemainingMin, 60, 'batVi.timeRemainingMin');
+
+assertEqual(formatPowerCompact(14.24), '14.2W', 'formatPowerCompact discharge');
+assertEqual(formatPowerCompact(42.5, {charging: true}), '+42.5W', 'formatPowerCompact charge');
+assertEqual(formatPowerCompact(24.52, {estimated: true}), '~24.5W', 'formatPowerCompact estimated');
+assertEqual(formatDurationCompact(200), '3h20m', 'formatDurationCompact');
+assertEqual(formatDurationCompact(45), '45m', 'formatDurationCompact <1h');
 
 // 5b. Rolling history ring buffer
 const hist = [];
